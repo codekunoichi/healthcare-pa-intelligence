@@ -1,7 +1,5 @@
-from .web_scraper import WebScrapingAgent
-from .document_processor import DocumentProcessor
-from .extraction_agent import ExtractionAgent
 from app.models.pa_models import ResearchRequest, ResearchResult, PARequirement, PAStatus
+from app.factories.payer_factory import create_payer_strategy
 import logging
 
 logger = logging.getLogger(__name__)
@@ -9,40 +7,34 @@ logger = logging.getLogger(__name__)
 class PAOrchestrator:
     def __init__(self, anthropic_api_key: str):
         self.anthropic_api_key = anthropic_api_key
-        self.document_processor = DocumentProcessor()
-        self.extraction_agent = ExtractionAgent(anthropic_api_key)
     
     async def research_pa_requirements(self, request: ResearchRequest) -> ResearchResult:
-        """Orchestrate the full PA research workflow"""
+        """Orchestrate the full PA research workflow using payer-specific strategies"""
         try:
             logger.info(f"Starting PA research for {request.cpt_code} with {request.payer}")
             
-            # Step 1: Web scraping
-            async with WebScrapingAgent() as scraper:
-                raw_sources = await scraper.scrape_multiple_sources(request.cpt_code)
+            # Create payer-specific strategy
+            strategy = create_payer_strategy(request.payer, self.anthropic_api_key)
             
-            if not raw_sources:
-                return self._create_unknown_result(request)
+            if not strategy:
+                logger.error(f"No strategy available for payer: {request.payer}")
+                return self._create_error_result(request, f"Unsupported payer: {request.payer}")
             
-            # Step 2: Document processing
-            processed_docs = []
-            for source in raw_sources:
-                processed = await self.document_processor.process_html_content(source)
-                processed_docs.append(processed)
+            # Use strategy to research PA requirements
+            async with strategy:
+                requirement = await strategy.research_cpt_code(request.cpt_code)
             
-            # Step 3: Extraction using AI
-            requirement = await self.extraction_agent.extract_pa_requirements(
-                request.cpt_code, request.payer, processed_docs
-            )
+            # Calculate confidence score based on strategy results
+            confidence_score = self._calculate_confidence_from_requirement(requirement)
             
-            # Calculate confidence score
-            confidence_score = self._calculate_confidence(requirement, processed_docs)
+            # Determine sources from requirement
+            sources = [requirement.url] if requirement.url else []
             
             return ResearchResult(
                 request=request,
                 requirement=requirement,
                 confidence_score=confidence_score,
-                sources=[doc.get('url', '') for doc in processed_docs]
+                sources=sources
             )
             
         except Exception as e:
@@ -81,17 +73,28 @@ class PAOrchestrator:
             sources=[]
         )
     
-    def _calculate_confidence(self, requirement: PARequirement, sources: list) -> float:
-        """Calculate confidence score based on sources and extracted data"""
-        base_score = 0.5
+    async def get_supported_payers(self) -> list[str]:
+        """Get list of supported payers"""
+        from app.factories.payer_factory import PayerStrategyFactory
+        supported = PayerStrategyFactory.get_supported_payers()
+        return list(supported.values())
+    
+    async def validate_payer(self, payer_name: str) -> bool:
+        """Check if a payer is supported"""
+        from app.factories.payer_factory import PayerStrategyFactory
+        return PayerStrategyFactory.is_payer_supported(payer_name)
+    
+    def _calculate_confidence_from_requirement(self, requirement: PARequirement) -> float:
+        """Calculate confidence score based on requirement details"""
+        base_score = 0.6  # Higher base score for strategy-based approach
         
-        # Increase confidence if we have multiple sources
-        source_bonus = min(len(sources) * 0.1, 0.3)
+        # Increase confidence if status is definitive (not unknown)
+        status_bonus = 0.2 if requirement.status != PAStatus.UNKNOWN else 0
         
         # Increase confidence if we have detailed criteria
-        criteria_bonus = 0.2 if requirement.criteria and len(requirement.criteria) > 0 else 0
+        criteria_bonus = 0.1 if requirement.criteria and len(requirement.criteria) > 0 else 0
         
         # Increase confidence if we have documentation requirements
         doc_bonus = 0.1 if requirement.documentation_required else 0
         
-        return min(base_score + source_bonus + criteria_bonus + doc_bonus, 1.0)
+        return min(base_score + status_bonus + criteria_bonus + doc_bonus, 1.0)
