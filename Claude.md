@@ -67,3 +67,6 @@ Shows combination of:
 - Focus on demonstrable results for healthcare audience
 - Ensure all components work together end-to-end
 - Include proper logging and error handling for demo reliability
+- Always use virtual environment for running the code.
+- use python3 for running code
+- Always follow red-green refactor TDD approach while developing code.
